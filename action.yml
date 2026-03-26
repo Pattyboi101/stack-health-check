@@ -1,0 +1,146 @@
+name: 'Stack Health Check'
+description: 'Analyze your dependency health on every PR. Posts a 0-100 score powered by IndieStack.'
+author: 'IndieStack'
+
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  manifest-path:
+    description: 'Path to package.json or requirements.txt (auto-detected if omitted)'
+    required: false
+    default: ''
+  api-key:
+    description: 'IndieStack API key for detailed reports (optional — works without one)'
+    required: false
+    default: ''
+  fail-below:
+    description: 'Fail the check if score drops below this threshold (0 to disable)'
+    required: false
+    default: '0'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Find manifest
+      id: find
+      shell: bash
+      run: |
+        MANIFEST_PATH="${{ inputs.manifest-path }}"
+        if [ -z "$MANIFEST_PATH" ]; then
+          if [ -f "package.json" ]; then
+            MANIFEST_PATH="package.json"
+          elif [ -f "requirements.txt" ]; then
+            MANIFEST_PATH="requirements.txt"
+          else
+            echo "::warning::No package.json or requirements.txt found"
+            echo "found=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+        fi
+        echo "path=$MANIFEST_PATH" >> $GITHUB_OUTPUT
+        echo "found=true" >> $GITHUB_OUTPUT
+
+        # Determine manifest type
+        case "$MANIFEST_PATH" in
+          *package.json) echo "type=package.json" >> $GITHUB_OUTPUT ;;
+          *requirements*) echo "type=requirements.txt" >> $GITHUB_OUTPUT ;;
+          *) echo "type=package.json" >> $GITHUB_OUTPUT ;;
+        esac
+
+    - name: Analyze dependencies
+      if: steps.find.outputs.found == 'true'
+      id: analyze
+      shell: bash
+      run: |
+        MANIFEST=$(cat "${{ steps.find.outputs.path }}")
+        MANIFEST_TYPE="${{ steps.find.outputs.type }}"
+
+        # Build request
+        PAYLOAD=$(jq -n \
+          --arg manifest "$MANIFEST" \
+          --arg type "$MANIFEST_TYPE" \
+          --arg source "github-action" \
+          --arg repo "${{ github.repository }}" \
+          '{manifest: $manifest, manifest_type: $type, source: $source, repo: $repo}')
+
+        # Add API key if provided
+        AUTH_HEADER=""
+        if [ -n "${{ inputs.api-key }}" ]; then
+          AUTH_HEADER="-H \"Authorization: Bearer ${{ inputs.api-key }}\""
+        fi
+
+        # Call IndieStack API
+        RESPONSE=$(curl -s -X POST \
+          -H "Content-Type: application/json" \
+          -H "X-GitHub-Action: true" \
+          -H "X-GitHub-Repo: ${{ github.repository }}" \
+          ${AUTH_HEADER} \
+          -d "$PAYLOAD" \
+          "https://indiestack.ai/api/analyze")
+
+        # Parse response
+        SCORE=$(echo "$RESPONSE" | jq -r '.score.total // empty')
+        if [ -z "$SCORE" ]; then
+          echo "::warning::IndieStack analysis failed: $(echo $RESPONSE | jq -r '.error // "unknown error"')"
+          exit 0
+        fi
+
+        echo "score=$SCORE" >> $GITHUB_OUTPUT
+        echo "freshness=$(echo $RESPONSE | jq -r '.score.freshness')" >> $GITHUB_OUTPUT
+        echo "cohesion=$(echo $RESPONSE | jq -r '.score.cohesion')" >> $GITHUB_OUTPUT
+        echo "modernity=$(echo $RESPONSE | jq -r '.score.modernity')" >> $GITHUB_OUTPUT
+        echo "matched=$(echo $RESPONSE | jq -r '.packages_matched')" >> $GITHUB_OUTPUT
+        echo "total=$(echo $RESPONSE | jq -r '.packages_total')" >> $GITHUB_OUTPUT
+        echo "share_url=$(echo $RESPONSE | jq -r '.share_url // empty')" >> $GITHUB_OUTPUT
+
+    - name: Comment on PR
+      if: steps.find.outputs.found == 'true' && steps.analyze.outputs.score != '' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        SCORE="${{ steps.analyze.outputs.score }}"
+        FRESHNESS="${{ steps.analyze.outputs.freshness }}"
+        COHESION="${{ steps.analyze.outputs.cohesion }}"
+        MODERNITY="${{ steps.analyze.outputs.modernity }}"
+        MATCHED="${{ steps.analyze.outputs.matched }}"
+        TOTAL="${{ steps.analyze.outputs.total }}"
+        SHARE_URL="${{ steps.analyze.outputs.share_url }}"
+        PR_NUMBER="${{ github.event.pull_request.number }}"
+
+        # Score emoji
+        if [ "$SCORE" -ge 80 ]; then ICON="🟢"; GRADE="Healthy"
+        elif [ "$SCORE" -ge 60 ]; then ICON="🟡"; GRADE="Needs attention"
+        else ICON="🔴"; GRADE="At risk"; fi
+
+        # Build comment body
+        BODY="${ICON} **Stack Health: ${SCORE}/100** — ${GRADE}"
+        BODY="${BODY}\n\nFreshness ${FRESHNESS} · Cohesion ${COHESION} · Modernity ${MODERNITY} · ${MATCHED}/${TOTAL} deps analyzed"
+
+        if [ -n "$SHARE_URL" ]; then
+          BODY="${BODY}\n\n[View full report](${SHARE_URL}) · Powered by [IndieStack](https://indiestack.ai/analyze)"
+        fi
+
+        # Delete previous IndieStack comment if exists
+        EXISTING=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.body | contains("Stack Health:")) | .id' 2>/dev/null | head -1)
+        if [ -n "$EXISTING" ]; then
+          gh api -X DELETE "repos/${{ github.repository }}/issues/comments/${EXISTING}" 2>/dev/null || true
+        fi
+
+        # Post comment
+        gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+          -f body="$(echo -e "$BODY")"
+
+    - name: Fail if below threshold
+      if: steps.analyze.outputs.score != '' && inputs.fail-below != '0'
+      shell: bash
+      run: |
+        SCORE="${{ steps.analyze.outputs.score }}"
+        THRESHOLD="${{ inputs.fail-below }}"
+        if [ "$SCORE" -lt "$THRESHOLD" ]; then
+          echo "::error::Stack Health Score ($SCORE) is below threshold ($THRESHOLD)"
+          exit 1
+        fi
